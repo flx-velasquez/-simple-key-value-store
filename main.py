@@ -175,16 +175,21 @@ class Database:
         return max(0, int(entry[2] - time.time() + 0.999))
 
     def range_keys(self, start, end):
-        """Return stored keys that fall within the specified range."""
+        """Return keys within the specified lexicographic range."""
 
         results = []
+
         for entry in list(self.entries):
-            if (self.get_entry(entry[0]) is not None
-                    and start <= entry[0] <= end):
-                results.append(entry[0])
+            key = entry[0]
+
+            if (self.get_entry(key) is not None
+                    and (not start or start <= key)
+                    and (not end or key <= end)):
+                results.append(key)
 
         return sorted(results)
 
+    
     def begin(self):
         """Start a transaction and save the current database state."""
 
@@ -341,6 +346,26 @@ class Database:
         # Include the ending index in the returned range.
         return items[max(0, start):stop + 1]
 
+    def lpop(self, key):
+        """Remove and return the first item in a stored list."""
+
+        entry = self.get_entry(key)
+
+        if entry is None or not (
+            isinstance(entry[1], list) and entry[1][0] == "__LIST__"
+        ):
+            return None
+
+        items = copy.deepcopy(entry[1][1])
+
+        if not items:
+            return None
+
+        value = items.pop(0)
+        self.set(key, ["__LIST__", items])
+
+        return value
+    
     def incr(self, key):
         """Increase a stored numeric value by one."""
 
@@ -383,11 +408,13 @@ class Database:
 
 
 def display(value):
-    if value is None:
-        return "(nil)"
-    return str(value)
+        """Convert database values into CLI output."""
+        if value is None:
+            return "(nil)"
+        return str(value)
 
-                                                            #RUN DATABASE
+
+
 def run():
     database = Database()
 
@@ -410,7 +437,9 @@ def run():
                 print("OK")
 
             elif command == "GET" and len(args) == 1:
-                print(display(database.get(args[0])))
+                value = database.get(args[0])
+                if value is not None:
+                    print(value)
 
             elif command == "DEL" and len(args) == 1:
                 print(1 if database.delete(args[0]) else 0)
@@ -436,8 +465,13 @@ def run():
                 print(database.ttl(args[0]))
 
             elif command == "RANGE" and len(args) == 2:
-                for key in database.range_keys(args[0], args[1]):
+                start = "" if args[0] == '""' else args[0]
+                end = "" if args[1] == '""' else args[1]
+
+                for key in database.range_keys(start, end):
                     print(key)
+
+                print("END")
 
             elif command == "BEGIN" and not args:
                 print("OK" if database.begin() else "ERR")
@@ -473,6 +507,9 @@ def run():
                     args[0], int(args[1]), int(args[2])
                 ):
                     print(value)
+
+            elif command == "LPOP" and len(args) == 1:
+                print(display(database.lpop(args[0])))        
 
             elif command == "INCR" and len(args) == 1:
                 print(display(database.incr(args[0])))
