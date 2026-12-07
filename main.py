@@ -11,22 +11,26 @@ class Database:
     def __init__(self, filename="data.db"):
         self.filename = filename
 
-        # each entry is [key, value, expiration_timestamp]
-        # list used instead of a built-in dictionary
+        # entries stored as [key, value, expiration_timestamp]
+        # lists used for indexing instead of built-in dictionary
         self.entries = []
 
+        # transaction state tracked separetly from the stored entries
         self.transaction = False
         self.pending = []
         self.snapshot = None
 
-        # Create the storage file if it does not already exist.
+        # create the storage file if it doesn't already exist.
         open(self.filename, "a", encoding="utf-8").close()
+        # rebuild the in-memory index by replaying the log
         self.load_database()
 
     def find_index(self, key):
+        # search for the key in the entries list and return its index, or -1 if not found
         for i, entry in enumerate(self.entries):
             if entry[0] == key:
                 return i
+            # return -1 if the key is not found in the entries list
         return -1
 
     def get_entry(self, key):
@@ -55,6 +59,7 @@ class Database:
 
             index = self.find_index(key)
 
+            # add new keys or replace existing entries with the latest value
             if index == -1:
                 self.entries.append([key, value, expiry])
             else:
@@ -62,21 +67,25 @@ class Database:
 
         elif operation == "DEL":
             index = self.find_index(record["key"])
+            # remove the entry from the list if it exists
             if index != -1:
                 self.entries.pop(index)
 
         elif operation == "FLUSHDB":
+            # clear all stored entries without removing sotrage files
             self.entries.clear()
 
 
-
+    
     def write_record(self, record):
-        """Apply a change and persist it to the append-only log."""
+        """Save a database operation and update the in-memory index."""
 
+        # During a transaction, hold changes until COMMIT is called.
         if self.transaction:
             self.pending.append(record)
             self.apply_record(record)
         else:
+            # Append each operation to the log so it can be replayed later.
             with open(self.filename, "a", encoding="utf-8") as file:
                 file.write(json.dumps(record) + "\n")
                 file.flush()
@@ -85,7 +94,7 @@ class Database:
             self.apply_record(record)
 
     def load_database(self):
-        """Replay the log to rebuild the in-memory index."""
+        """Rebuild the in-memory index by replaying the append-only log."""
 
         with open(self.filename, "r", encoding="utf-8") as file:
             for line in file:
@@ -93,9 +102,12 @@ class Database:
                     record = json.loads(line)
                     self.apply_record(record)
                 except (json.JSONDecodeError, KeyError, TypeError):
+                    # Skip malformed records so one bad line does not stop recovery.
                     continue
 
     def set(self, key, value):
+        """Add a key or replace its existing value."""
+
         self.write_record({
             "op": "SET",
             "key": key,
@@ -103,30 +115,40 @@ class Database:
             "expiry": None
         })
 
-
     def get(self, key):
+        """Return the value associated with a key."""
+
         entry = self.get_entry(key)
         if entry is None:
             return None
         return entry[1]
 
     def delete(self, key):
+        """Remove a key and report whether it existed."""
+
         existed = self.get_entry(key) is not None
         self.write_record({"op": "DEL", "key": key})
         return existed
 
     def exists(self, key):
+        """Check whether a key is currently stored."""
+
         return self.get_entry(key) is not None
 
     def mset(self, pairs):
+        """Store multiple key-value pairs."""
+
         for key, value in pairs:
             self.set(key, value)
 
     def mget(self, keys):
+        """Return the values associated with multiple keys."""
+
         return [self.get(key) for key in keys]
 
-
     def expire(self, key, seconds):
+        """Set an expiration time for an existing key."""
+
         entry = self.get_entry(key)
         if entry is None:
             return False
@@ -139,8 +161,9 @@ class Database:
         })
         return True
 
- 
     def ttl(self, key):
+        """Return the remaining lifetime of a key in seconds."""
+
         entry = self.get_entry(key)
 
         if entry is None:
@@ -151,31 +174,36 @@ class Database:
 
         return max(0, int(entry[2] - time.time() + 0.999))
 
-
     def range_keys(self, start, end):
+        """Return stored keys that fall within the specified range."""
+
         results = []
         for entry in list(self.entries):
             if (self.get_entry(entry[0]) is not None
-                and start <= entry[0] <= end):
+                    and start <= entry[0] <= end):
                 results.append(entry[0])
 
         return sorted(results)
 
-
     def begin(self):
+        """Start a transaction and save the current database state."""
+
         if self.transaction:
             return False
 
+        # Keep a copy so ABORT can restore the original entries.
         self.snapshot = copy.deepcopy(self.entries)
         self.pending = []
         self.transaction = True
         return True
 
-
     def commit(self):
+        """Write all pending transaction operations to the log."""
+
         if not self.transaction:
             return False
 
+        # Save the queued operations together before ending the transaction.
         with open(self.filename, "a", encoding="utf-8") as file:
             file.writelines(json.dumps(record) + "\n" for record in self.pending)
             file.flush()
@@ -186,8 +214,9 @@ class Database:
         self.transaction = False
         return True
 
-
     def abort(self):
+        """Cancel a transaction and restore the saved database state."""
+
         if not self.transaction:
             return False
 
@@ -197,30 +226,43 @@ class Database:
         self.transaction = False
         return True
 
+
+    
     def hset(self, name, field, value):
+        """Add or update a field in a hash."""
+
         entry = self.get_entry(name)
 
         if entry is None:
+            # Create a new hash when the key does not exist.
             fields = []
         elif isinstance(entry[1], list) and entry[1][0] == "__HASH__":
+            # Copy existing fields so updates do not modify stored data directly.
             fields = copy.deepcopy(entry[1][1])
         else:
+            # Do not overwrite a key that stores a different data type.
             return False
 
         updated = False
+
+        # Replace the value if the field already exists.
         for item in fields:
             if item[0] == field:
                 item[1] = value
                 updated = True
                 break
 
+        # Add the field when it was not found.
         if not updated:
             fields.append([field, value])
 
+        # Store the updated hash using its identifying marker.
         self.set(name, ["__HASH__", fields])
         return True
 
     def hget(self, name, field):
+        """Retrieve the value associated with a hash field."""
+
         entry = self.get_entry(name)
 
         if entry is None or not (
@@ -228,6 +270,7 @@ class Database:
         ):
             return None
 
+        # Search the hash fields for the requested field name.
         for item in entry[1][1]:
             if item[0] == field:
                 return item[1]
@@ -235,6 +278,8 @@ class Database:
         return None
 
     def hgetall(self, name):
+        """Return all fields and values stored in a hash."""
+
         entry = self.get_entry(name)
 
         if entry is None or not (
@@ -245,30 +290,41 @@ class Database:
         return entry[1][1]
 
     def lpush(self, key, value):
+        """Insert a value at the beginning of a list."""
         return self.list_push(key, value, left=True)
 
     def rpush(self, key, value):
+        """Insert a value at the end of a list."""
         return self.list_push(key, value, left=False)
 
     def list_push(self, key, value, left):
+        """Add an item to either end of a stored list."""
+
         entry = self.get_entry(key)
 
         if entry is None:
+            # Start with an empty list when the key does not exist.
             items = []
         elif isinstance(entry[1], list) and entry[1][0] == "__LIST__":
+            # Copy the existing items before making changes.
             items = copy.deepcopy(entry[1][1])
         else:
+            # Do not replace a key containing another data type.
             return False
 
+        # LPUSH inserts at the beginning; RPUSH appends at the end.
         if left:
             items.insert(0, value)
         else:
             items.append(value)
 
+        # Save the updated list with its identifying marker.
         self.set(key, ["__LIST__", items])
         return True
 
     def lrange(self, key, start, stop):
+        """Return a selected range of items from a list."""
+
         entry = self.get_entry(key)
 
         if entry is None or not (
@@ -278,38 +334,49 @@ class Database:
 
         items = entry[1][1]
 
+        # Convert a negative ending index into its position from the start.
         if stop < 0:
             stop = len(items) + stop
 
+        # Include the ending index in the returned range.
         return items[max(0, start):stop + 1]
 
     def incr(self, key):
+        """Increase a stored numeric value by one."""
+
         value = self.get(key)
 
+        # Treat a missing key as zero before incrementing.
         if value is None:
             value = 0
 
         try:
             value = int(value) + 1
         except (ValueError, TypeError):
+            # Return None when the existing value is not numeric.
             return None
 
         self.set(key, value)
         return value
 
     def decr(self, key):
+        """Decrease a stored numeric value by one."""
+
         value = self.get(key)
 
+        # Treat a missing key as zero before decrementing.
         if value is None:
             value = 0
 
         try:
             value = int(value) - 1
         except (ValueError, TypeError):
+            # Return None when the existing value is not numeric.
             return None
 
         self.set(key, value)
         return value
+
 
     def flushdb(self):
         self.write_record({"op": "FLUSHDB"})
